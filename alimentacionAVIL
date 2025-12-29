@@ -1,0 +1,758 @@
+import requests
+from requests.adapters import HTTPAdapter, Retry
+import pyodbc
+import zipfile
+import io
+import pandas as pd
+from datetime import datetime, timedelta
+import time
+from collections import defaultdict
+
+# ==================== CONFIGURACIÓN ====================
+
+# --- API GO CONTACT ---
+AUTH_URL = "https://cac-abogados-davivienda.gocontact.com/poll/auth/token"
+GENERATE_URL = "https://cac-abogados-davivienda.gocontact.com/poll/api/reportdesigner/generateReport"
+DOWNLOAD_URL = "https://cac-abogados-davivienda.gocontact.com/poll/api/reportdesigner/{reportJobId}/download"
+
+BASIC_USER = "api_cac@cac-abogados-davivienda.gocontact.com"
+BASIC_PASS = "&x/TKHY49qcnxNRr"
+
+# --- SQL SERVER ---
+SQL_SERVER = "172.16.11.160"
+SQL_USER = "cgelvis"
+SQL_PASS = "Cac2023*"
+SQL_DATABASE = "Data warehouse"
+
+# --- TABLA DESTINO ---
+TABLA_DESTINO = "GESTION_GO_CONTACT_DAVIVIENDA_AVIL"
+TABLA_OBLIGACIONES = "ASIGNACION_MENUAL"
+
+# --- CONFIGURACIÓN DE TEMPLATES ---
+TEMPLATES_CONFIG = [
+    {
+        "nombre": "OUTBOUND",
+        "owner_type": "Outbound",
+        "templateId": 15,
+        "ownerType": "campaign",
+        "includeALLOwners": True,
+        "columna_nivel": "3-4 Nivel 2"
+    },
+    {
+        "nombre": "INBOUND",
+        "owner_type": "Inbound",
+        "templateId": 16,
+        "ownerType": "queue",
+        "includeALLOwners": True,
+        "columna_nivel": "3-9 Nivel 2"
+    }
+]
+
+# --- RANGO DE FECHAS ---
+FECHA_INICIO = "2025-12-01 00:00:00"
+# Fecha fin será la fecha actual
+FECHA_FIN = datetime.now().strftime("%Y-%m-%d 23:59:59")
+
+DATA_TYPE = 0
+USUARIO_CARGA = "CrisAvi"
+
+# --- CONFIGURACIÓN DE ESPERA ---
+MAX_INTENTOS_DESCARGA = 40  # Aumentado de 30 a 40
+TIEMPO_ESPERA_ENTRE_INTENTOS = 15  # Aumentado de 10 a 15
+
+# --- HORARIOS DE EJECUCIÓN ---
+SCHEDULED_TIMES = ['12:00', '13:00', '14:00', '15:00', '16:00', '17:00', 
+                   '18:00', '18:10']
+
+# --- FILTRO NIVEL 2 PERMITIDOS ---
+NIVEL_2_PERMITIDOS = [
+    'Acepta Estrategia',
+    'Contacto Cliente SIN Negoc',
+    'Promesa de Pago'
+]
+
+# ==================== MAPEO DE COLUMNAS ====================
+
+# Mapeo de columnas esperadas del reporte a columnas finales
+COLUMNAS_MAPEO = {
+    "Call start": "Call_start",
+    "UUID de llamada": "UUID_de_llamada",
+    "Ruta de la grabación": "Ruta_de_la_grabacion",
+    "Talk Time": "Talk_Time",
+    "IDENTIFICACION [field4]": "IDENTIFICACION",
+    "Phone": "Phone",
+    "TIPO_ID [field3]": "TIPO_ID",
+    "3-4 Nivel 2": "Nivel_2",
+    "3-9 Nivel 2": "Nivel_2"
+}
+
+# ==================== FUNCIONES SQL ====================
+
+def get_sql_connection():
+    """Establece conexión con SQL Server."""
+    try:
+        conn_str = (
+            "DRIVER={ODBC Driver 17 for SQL Server};"
+            f"SERVER={SQL_SERVER};"
+            f"DATABASE={SQL_DATABASE};"
+            f"UID={SQL_USER};"
+            f"PWD={SQL_PASS};"
+        )
+        return pyodbc.connect(conn_str, timeout=10)
+    except Exception as e:
+        print(f"❌ Error conectando a SQL: {e}")
+        return None
+
+
+def crear_tabla_si_no_existe():
+    """Crea la tabla destino si no existe."""
+    conn = get_sql_connection()
+    if not conn:
+        return False
+    
+    try:
+        cursor = conn.cursor()
+        
+        create_query = f"""
+        IF NOT EXISTS (SELECT * FROM sysobjects WHERE name='{TABLA_DESTINO}' AND xtype='U')
+        BEGIN
+            CREATE TABLE [dbo].[{TABLA_DESTINO}] (
+                [id] INT IDENTITY(1,1) PRIMARY KEY,
+                [Call_start] NVARCHAR(50),
+                [UUID_de_llamada] NVARCHAR(255) NOT NULL UNIQUE,
+                [Ruta_de_la_grabacion] NVARCHAR(MAX),
+                [Talk_Time] NVARCHAR(50),
+                [IDENTIFICACION] NVARCHAR(100),
+                [Phone] NVARCHAR(50),
+                [TIPO_ID] NVARCHAR(50),
+                [Owner_Type] NVARCHAR(50),
+                [Nivel_2] NVARCHAR(255),
+                [Obligaciones] NVARCHAR(MAX),
+                [FechaInsercion] DATETIME DEFAULT GETDATE(),
+                [CargadoPor] NVARCHAR(50),
+                INDEX idx_uuid (UUID_de_llamada),
+                INDEX idx_identificacion (IDENTIFICACION)
+            )
+        END
+        """
+        
+        cursor.execute(create_query)
+        conn.commit()
+        cursor.close()
+        conn.close()
+        print(f"✅ Tabla {TABLA_DESTINO} verificada/creada correctamente")
+        return True
+    except Exception as e:
+        print(f"❌ Error creando tabla: {e}")
+        if conn:
+            conn.close()
+        return False
+
+
+def obtener_uuids_existentes():
+    """Obtiene todos los UUIDs ya cargados en la tabla."""
+    conn = get_sql_connection()
+    if not conn:
+        return set()
+    
+    try:
+        cursor = conn.cursor()
+        cursor.execute(f"SELECT DISTINCT UUID_de_llamada FROM [dbo].[{TABLA_DESTINO}]")
+        uuids = {row[0].strip().lower() for row in cursor.fetchall() if row[0]}
+        cursor.close()
+        conn.close()
+        print(f"📋 UUIDs existentes en BD: {len(uuids)}")
+        return uuids
+    except Exception as e:
+        print(f"⚠️ Error obteniendo UUIDs existentes: {e}")
+        if conn:
+            conn.close()
+        return set()
+
+
+def obtener_obligaciones_por_identificacion():
+    """Obtiene todas las obligaciones agrupadas por identificación desde ASIGNACION_MENUAL."""
+    conn = get_sql_connection()
+    if not conn:
+        return {}
+    
+    try:
+        cursor = conn.cursor()
+        
+        # Verificar si la tabla existe
+        cursor.execute(f"""
+            SELECT COUNT(*) 
+            FROM INFORMATION_SCHEMA.TABLES 
+            WHERE TABLE_NAME = '{TABLA_OBLIGACIONES}'
+        """)
+        
+        if cursor.fetchone()[0] == 0:
+            print(f"⚠️ Tabla {TABLA_OBLIGACIONES} no existe")
+            cursor.close()
+            conn.close()
+            return {}
+        
+        cursor.execute(f"""
+            SELECT [IDENTIFICACION], [OBLIGACION]
+            FROM [dbo].[{TABLA_OBLIGACIONES}]
+            WHERE [IDENTIFICACION] IS NOT NULL 
+            AND [OBLIGACION] IS NOT NULL
+            AND [IDENTIFICACION] <> ''
+            AND [OBLIGACION] <> ''
+        """)
+        
+        # Agrupar obligaciones por identificación
+        obligaciones_dict = defaultdict(set)
+        for row in cursor.fetchall():
+            identificacion = str(row[0]).strip()
+            obligacion = str(row[1]).strip()
+            if identificacion and obligacion:
+                obligaciones_dict[identificacion].add(obligacion)
+        
+        # Convertir sets a strings separados por coma
+        obligaciones_map = {
+            k: ",".join(sorted(v)) for k, v in obligaciones_dict.items()
+        }
+        
+        cursor.close()
+        conn.close()
+        print(f"✅ Obligaciones cargadas para {len(obligaciones_map)} identificaciones")
+        return obligaciones_map
+    except Exception as e:
+        print(f"⚠️ Error obteniendo obligaciones: {e}")
+        if conn:
+            conn.close()
+        return {}
+
+
+def insertar_registros_sql(df):
+    """Inserta registros nuevos en SQL Server."""
+    if df.empty:
+        print("⚠️ No hay registros para insertar")
+        return 0
+    
+    conn = get_sql_connection()
+    if not conn:
+        return 0
+    
+    insertados = 0
+    
+    try:
+        # Asegurar que TIPO_ID sea siempre "CC"
+        df['TIPO_ID'] = 'CC'
+        
+        # Convertir todos los valores a string y limpiar
+        for col in df.columns:
+            df[col] = df[col].astype(str).str.strip()
+            df[col] = df[col].replace('nan', '').replace('None', '').replace('NaN', '')
+        
+        cursor = conn.cursor()
+        
+        insert_query = f"""
+        INSERT INTO [dbo].[{TABLA_DESTINO}] 
+        (Call_start, UUID_de_llamada, Ruta_de_la_grabacion, Talk_Time, 
+         IDENTIFICACION, Phone, TIPO_ID, Owner_Type, Nivel_2, Obligaciones, CargadoPor)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """
+        
+        # Insertar en lotes pequeños para evitar errores
+        batch_size = 1000
+        total_rows = len(df)
+        
+        for i in range(0, total_rows, batch_size):
+            batch = df.iloc[i:i+batch_size]
+            
+            data_to_insert = [
+                (
+                    str(row['Call_start'])[:50] if row['Call_start'] else '',
+                    str(row['UUID_de_llamada'])[:255] if row['UUID_de_llamada'] else '',
+                    str(row['Ruta_de_la_grabacion']) if row['Ruta_de_la_grabacion'] else '',
+                    str(row['Talk_Time'])[:50] if row['Talk_Time'] else '',
+                    str(row['IDENTIFICACION'])[:100] if row['IDENTIFICACION'] else '',
+                    str(row['Phone'])[:50] if row['Phone'] else '',
+                    'CC',  # TIPO_ID siempre CC
+                    str(row['Owner_Type'])[:50] if row['Owner_Type'] else '',
+                    str(row['Nivel_2'])[:255] if row['Nivel_2'] else '',
+                    str(row['Obligaciones']) if row['Obligaciones'] else '',
+                    USUARIO_CARGA
+                )
+                for _, row in batch.iterrows()
+            ]
+            
+            try:
+                cursor.fast_executemany = True
+                cursor.executemany(insert_query, data_to_insert)
+                conn.commit()
+                insertados += len(data_to_insert)
+                print(f"  ✓ Insertados {insertados}/{total_rows} registros")
+            except Exception as batch_error:
+                print(f"⚠️ Error en lote {i}-{i+batch_size}: {batch_error}")
+                conn.rollback()
+                # Intentar insertar uno por uno en caso de error
+                for single_row in data_to_insert:
+                    try:
+                        cursor.execute(insert_query, single_row)
+                        conn.commit()
+                        insertados += 1
+                    except Exception as single_error:
+                        print(f"⚠️ Error insertando UUID {single_row[1]}: {single_error}")
+                        conn.rollback()
+        
+        cursor.close()
+        conn.close()
+        print(f"✅ Total registros insertados en SQL: {insertados}")
+        return insertados
+    except Exception as e:
+        print(f"❌ Error general insertando registros: {e}")
+        if conn:
+            try:
+                conn.close()
+            except:
+                pass
+        return 0
+
+
+# ==================== FUNCIONES API GO CONTACT ====================
+
+def obtener_token():
+    """Obtiene token de autenticación."""
+    print("\n[TOKEN] Solicitando token...")
+    
+    try:
+        resp = requests.post(AUTH_URL, auth=(BASIC_USER, BASIC_PASS), timeout=20)
+        
+        if resp.status_code != 200:
+            raise Exception(f"Error obteniendo token (HTTP {resp.status_code})")
+        
+        token = resp.json().get("token")
+        
+        if not token:
+            raise Exception("No se recibió token")
+        
+        print("✅ Token obtenido correctamente")
+        return token
+    except Exception as e:
+        print(f"❌ Error obteniendo token: {e}")
+        return None
+
+
+def generar_reporte(token, config, start_date, end_date):
+    """Genera reporte en Go Contact."""
+    print(f"\n[REPORTE] Generando reporte {config['nombre']}...")
+    print(f"  Template ID: {config['templateId']}")
+    print(f"  Owner Type: {config['ownerType']}")
+    print(f"  Rango: {start_date} a {end_date}")
+    
+    headers = {"Authorization": f"Bearer {token}"}
+    
+    payload = {
+        "api_download": True,
+        "ownerType": config["ownerType"],
+        "startDate": start_date,
+        "endDate": end_date,
+        "dataType": DATA_TYPE,
+        "templateId": config["templateId"],
+        "includeALLOwners": config["includeALLOwners"]
+    }
+    
+    try:
+        resp = requests.post(GENERATE_URL, json=payload, headers=headers, timeout=30)
+        
+        if resp.status_code != 200:
+            raise Exception(f"Error generando reporte (HTTP {resp.status_code})")
+        
+        data = resp.json()
+        report_job_id = data.get("reportJobId")
+        
+        if not report_job_id:
+            raise Exception("No se recibió reportJobId")
+        
+        print(f"✅ Reporte generado. ReportJobId: {report_job_id}")
+        return report_job_id
+    except Exception as e:
+        print(f"❌ Error generando reporte: {e}")
+        return None
+
+
+def descargar_archivo(token, report_job_id):
+    """Descarga el reporte con reintentos robustos y manejo de errores de conexión."""
+    print(f"[DESCARGA] Esperando reporte {report_job_id}...")
+    
+    headers = {"Authorization": f"Bearer {token}"}
+    url = DOWNLOAD_URL.format(reportJobId=report_job_id)
+    
+    for intento in range(1, MAX_INTENTOS_DESCARGA + 1):
+        print(f"  Intento {intento}/{MAX_INTENTOS_DESCARGA}...", end=" ")
+        
+        try:
+            # Configuración de sesión con reintentos
+            session = requests.Session()
+            retry_strategy = Retry(
+                total=3,
+                backoff_factor=1,
+                status_forcelist=[429, 500, 502, 503, 504],
+            )
+            adapter = HTTPAdapter(max_retries=retry_strategy)
+            session.mount("http://", adapter)
+            session.mount("https://", adapter)
+            
+            # Descargar con streaming para archivos grandes
+            resp = session.get(
+                url, 
+                headers=headers, 
+                timeout=(30, 300),  # (connect timeout, read timeout)
+                stream=True
+            )
+            
+            if resp.status_code == 200:
+                # Descargar el contenido completo en chunks
+                content = b''
+                content_length = resp.headers.get('Content-Length')
+                
+                if content_length:
+                    print(f"📦 Tamaño: {int(content_length) / 1024 / 1024:.2f} MB", end=" ")
+                
+                try:
+                    for chunk in resp.iter_content(chunk_size=8192):
+                        if chunk:
+                            content += chunk
+                    
+                    # Verificar si se descargó completamente
+                    if content_length and len(content) < int(content_length):
+                        print(f"⚠️ Descarga incompleta: {len(content)}/{content_length} bytes")
+                        session.close()
+                        time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+                        continue
+                    
+                    print("✅")
+                    session.close()
+                    return content
+                    
+                except requests.exceptions.ChunkedEncodingError as e:
+                    print(f"⚠️ Error en chunks: {str(e)[:50]}...")
+                    session.close()
+                    time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+                    continue
+                    
+            elif resp.status_code == 202:
+                print("⏳ Procesando...")
+                session.close()
+                time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+            else:
+                print(f"❌ HTTP {resp.status_code}")
+                session.close()
+                if intento < MAX_INTENTOS_DESCARGA:
+                    time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+                else:
+                    return None
+                    
+        except requests.exceptions.ConnectionError as e:
+            print(f"⚠️ Error de conexión: {str(e)[:50]}...")
+            time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+            
+        except requests.exceptions.Timeout as e:
+            print(f"⚠️ Timeout: {str(e)[:50]}...")
+            time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+            
+        except Exception as e:
+            print(f"❌ Error inesperado: {str(e)[:50]}...")
+            time.sleep(TIEMPO_ESPERA_ENTRE_INTENTOS)
+    
+    print(f"❌ Fallo después de {MAX_INTENTOS_DESCARGA} intentos")
+    return None
+
+
+def procesar_archivo(file_content):
+    """Procesa el archivo descargado (ZIP o CSV) y retorna DataFrame."""
+    if not file_content:
+        return None
+    
+    csv_args = {'sep': ';', 'encoding': 'utf-8', 'engine': 'python'}
+    df = None
+    file_io = io.BytesIO(file_content)
+    
+    try:
+        # Intentar como ZIP
+        z = zipfile.ZipFile(file_io)
+        print("[PROCESO] Procesando ZIP...")
+        
+        for fname in z.namelist():
+            if fname.endswith(".csv"):
+                print(f"  Extrayendo {fname}")
+                df = pd.read_csv(z.open(fname), **csv_args)
+                break
+            elif fname.endswith(".xlsx"):
+                print(f"  Extrayendo {fname}")
+                df = pd.read_excel(z.open(fname))
+                break
+        
+        if df is None:
+            raise zipfile.BadZipFile
+    except zipfile.BadZipFile:
+        # Intentar como CSV directo
+        file_io.seek(0)
+        try:
+            df = pd.read_csv(file_io, **csv_args)
+            print("[PROCESO] Procesando CSV directo")
+        except Exception as e:
+            print(f"❌ Error procesando archivo: {e}")
+            return None
+    
+    if df is not None:
+        df.dropna(how='all', inplace=True)
+    
+    return df
+
+
+# ==================== PROCESO PRINCIPAL ====================
+
+def normalizar_columnas(df, columna_nivel):
+    """Normaliza las columnas del DataFrame según el mapeo."""
+    # Crear un mapeo flexible que busque coincidencias
+    columnas_actuales = df.columns.tolist()
+    rename_dict = {}
+    
+    for col_original, col_final in COLUMNAS_MAPEO.items():
+        # Buscar coincidencia exacta o similar
+        for col_actual in columnas_actuales:
+            col_actual_clean = col_actual.strip()
+            if col_actual_clean == col_original or col_actual_clean.lower() == col_original.lower():
+                rename_dict[col_actual] = col_final
+                break
+    
+    # Renombrar columnas
+    df.rename(columns=rename_dict, inplace=True)
+    
+    # Si existe la columna de nivel específica, renombrarla a Nivel_2
+    if columna_nivel in df.columns:
+        df.rename(columns={columna_nivel: "Nivel_2"}, inplace=True)
+    
+    return df
+
+
+def procesar_template(token, config, uuids_existentes, obligaciones_map):
+    """Procesa un template completo y retorna DataFrame filtrado."""
+    print(f"\n{'='*70}")
+    print(f"PROCESANDO TEMPLATE: {config['nombre']}")
+    print(f"{'='*70}")
+    
+    # Generar reporte
+    report_id = generar_reporte(token, config, FECHA_INICIO, FECHA_FIN)
+    if not report_id:
+        return None
+    
+    # Descargar archivo
+    file_content = descargar_archivo(token, report_id)
+    if not file_content:
+        return None
+    
+    # Procesar archivo
+    df = procesar_archivo(file_content)
+    if df is None or df.empty:
+        print(f"⚠️ No hay datos en el reporte {config['nombre']}")
+        return None
+    
+    print(f"📊 Registros descargados: {len(df)}")
+    
+    # Normalizar columnas
+    df = normalizar_columnas(df, config['columna_nivel'])
+    
+    # Verificar columnas requeridas
+    columnas_requeridas = ['UUID_de_llamada', 'Ruta_de_la_grabacion', 'IDENTIFICACION']
+    columnas_faltantes = [col for col in columnas_requeridas if col not in df.columns]
+    
+    if columnas_faltantes:
+        print(f"⚠️ Columnas faltantes: {columnas_faltantes}")
+        print(f"Columnas disponibles: {df.columns.tolist()}")
+        return None
+    
+    # Agregar Owner_Type
+    df['Owner_Type'] = config['owner_type']
+    
+    # Filtrar registros
+    print("🔍 Aplicando filtros...")
+    
+    # Filtro 1: Ruta de grabación no vacía
+    df = df[df['Ruta_de_la_grabacion'].notna()]
+    df = df[df['Ruta_de_la_grabacion'].astype(str).str.strip() != '']
+    print(f"  ✓ Con ruta de grabación: {len(df)}")
+    
+    # Filtro 2: Identificación no vacía
+    df = df[df['IDENTIFICACION'].notna()]
+    df = df[df['IDENTIFICACION'].astype(str).str.strip() != '']
+    print(f"  ✓ Con identificación: {len(df)}")
+    
+    # Filtro 3: UUIDs nuevos (no existentes en BD)
+    df['UUID_normalized'] = df['UUID_de_llamada'].astype(str).str.strip().str.lower()
+    df = df[~df['UUID_normalized'].isin(uuids_existentes)]
+    df = df.drop(columns=['UUID_normalized'])
+    print(f"  ✓ UUIDs nuevos: {len(df)}")
+    
+    # Filtro 4: Solo registros con Nivel_2 permitidos
+    if 'Nivel_2' in df.columns:
+        df['Nivel_2_clean'] = df['Nivel_2'].astype(str).str.strip()
+        df = df[df['Nivel_2_clean'].isin(NIVEL_2_PERMITIDOS)]
+        df = df.drop(columns=['Nivel_2_clean'])
+        print(f"  ✓ Con Nivel_2 permitido ({', '.join(NIVEL_2_PERMITIDOS)}): {len(df)}")
+    else:
+        print(f"  ⚠️ Columna Nivel_2 no encontrada")
+    
+    if df.empty:
+        print("⚠️ No hay registros nuevos después de filtros")
+        return None
+    
+    # Eliminar duplicados por UUID
+    df = df.drop_duplicates(subset=['UUID_de_llamada'], keep='first')
+    print(f"  ✓ Después de eliminar duplicados: {len(df)}")
+    
+    # Agregar obligaciones
+    print("🔗 Agregando obligaciones...")
+    df['IDENTIFICACION_clean'] = df['IDENTIFICACION'].astype(str).str.strip()
+    df['Obligaciones'] = df['IDENTIFICACION_clean'].map(obligaciones_map).fillna('')
+    df = df.drop(columns=['IDENTIFICACION_clean'])
+    
+    obligaciones_encontradas = (df['Obligaciones'] != '').sum()
+    print(f"  ✓ Registros con obligaciones: {obligaciones_encontradas}/{len(df)}")
+    
+    # Asegurar que todas las columnas necesarias existen
+    columnas_finales = ['Call_start', 'UUID_de_llamada', 'Ruta_de_la_grabacion', 
+                        'Talk_Time', 'IDENTIFICACION', 'Phone', 'TIPO_ID', 
+                        'Owner_Type', 'Nivel_2', 'Obligaciones']
+    
+    for col in columnas_finales:
+        if col not in df.columns:
+            df[col] = ''
+    
+    df = df[columnas_finales]
+    
+    return df
+
+
+def ejecutar_proceso_completo():
+    """Ejecuta el proceso completo de ETL."""
+    print(f"\n{'='*70}")
+    print(f"🚀 INICIO PROCESO ETL - {datetime.now().strftime('%d/%m/%Y %I:%M:%S %p')}")
+    print(f"{'='*70}")
+    print(f"📅 Rango: {FECHA_INICIO} a {FECHA_FIN}")
+    print(f"{'='*70}\n")
+    
+    # Crear tabla si no existe
+    if not crear_tabla_si_no_existe():
+        print("❌ Error verificando/creando tabla")
+        return
+    
+    # Obtener UUIDs existentes
+    uuids_existentes = obtener_uuids_existentes()
+    
+    # Obtener obligaciones
+    obligaciones_map = obtener_obligaciones_por_identificacion()
+    
+    # Obtener token
+    token = obtener_token()
+    if not token:
+        print("❌ No se pudo obtener token")
+        return
+    
+    # Procesar ambos templates
+    dfs_a_unir = []
+    
+    for config in TEMPLATES_CONFIG:
+        df = procesar_template(token, config, uuids_existentes, obligaciones_map)
+        if df is not None and not df.empty:
+            dfs_a_unir.append(df)
+    
+    # Unificar DataFrames
+    if not dfs_a_unir:
+        print("\n⚠️ No hay registros nuevos para cargar")
+        return
+    
+    print(f"\n{'='*70}")
+    print("📊 UNIFICANDO DATOS")
+    print(f"{'='*70}")
+    
+    df_final = pd.concat(dfs_a_unir, ignore_index=True)
+    print(f"✅ Total registros unificados: {len(df_final)}")
+    
+    # Eliminar duplicados finales por UUID
+    df_final = df_final.drop_duplicates(subset=['UUID_de_llamada'], keep='first')
+    print(f"✅ Después de eliminar duplicados finales: {len(df_final)}")
+    
+    # Insertar en SQL
+    insertados = insertar_registros_sql(df_final)
+    
+    # Resumen final
+    print(f"\n{'='*70}")
+    print(f"📊 RESUMEN FINAL")
+    print(f"{'─'*70}")
+    print(f"   • Registros insertados: {insertados}")
+    print(f"   • Total UUIDs en BD: {len(uuids_existentes) + insertados}")
+    print(f"{'='*70}\n")
+    
+    print(f"✅ PROCESO COMPLETADO - {datetime.now().strftime('%d/%m/%Y %I:%M:%S %p')}")
+    print(f"{'='*70}\n")
+
+
+def calcular_tiempo_restante():
+    """Calcula tiempo hasta el próximo corte."""
+    now = datetime.now()
+    proximos = []
+    
+    for scheduled in SCHEDULED_TIMES:
+        h, m = map(int, scheduled.split(':'))
+        scheduled_time = now.replace(hour=h, minute=m, second=0, microsecond=0)
+        
+        if scheduled_time <= now:
+            scheduled_time += timedelta(days=1)
+        
+        proximos.append(scheduled_time)
+    
+    proximo = min(proximos)
+    delta = proximo - now
+    
+    horas = int(delta.total_seconds() // 3600)
+    minutos = int((delta.total_seconds() % 3600) // 60)
+    
+    return f"{horas}h {minutos}m", proximo.strftime('%I:%M %p')
+
+
+# ==================== MAIN ====================
+
+def main():
+    """Función principal con ejecución programada."""
+    print("\n" + "="*70)
+    print("🚀 SISTEMA ETL GO CONTACT - INBOUND/OUTBOUND UNIFICADO")
+    print("="*70)
+    print(f"⏰ Horarios de ejecución: {', '.join(SCHEDULED_TIMES)}")
+    print("="*70 + "\n")
+    
+    print("✅ Sistema iniciado\n")
+    
+    try:
+        while True:
+            now = datetime.now()
+            
+            ejecutar = False
+            for scheduled in SCHEDULED_TIMES:
+                h, m = map(int, scheduled.split(':'))
+                if now.hour == h and now.minute == m:
+                    ejecutar = True
+                    break
+            
+            if ejecutar:
+                ejecutar_proceso_completo()
+                time.sleep(120)  # Esperar 2 minutos para evitar doble ejecución
+            else:
+                tiempo_restante, proxima_hora = calcular_tiempo_restante()
+                print(f"⏰ Próxima ejecución: {proxima_hora} (en {tiempo_restante})")
+                time.sleep(60)
+    
+    except KeyboardInterrupt:
+        print("\n⏹️  SISTEMA DETENIDO")
+
+
+if __name__ == "__main__":
+    # Descomentar la siguiente línea para ejecutar modo programado
+    # main()
+    
+    # Para ejecutar inmediatamente (pruebas):
+    ejecutar_proceso_completo()
